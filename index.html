@@ -228,6 +228,21 @@
 .svg-opt-card { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; padding:12px; border:1px solid var(--border); background:var(--card); cursor:pointer; text-align:center; font-size:12.5px; }
 .svg-opt-card.selected { border:2px solid var(--ink); background:var(--bg); }
 .svg-opt-card svg { width:86px; height:58px; display:block; }
+.exam-lock-bar { position:sticky; top:0; z-index:40; background:var(--ink); color:#FFFFFF; padding:10px 14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:16px; border:1px solid var(--ink); }
+.exam-timer { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:16px; font-weight:700; letter-spacing:0.04em; padding:2px 8px; background:#FFFFFF; color:var(--ink); border-radius:2px; }
+.exam-timer.urgent { background:#B91C1C; color:#FFFFFF; }
+.exam-gate { border:1px solid var(--border-strong); background:var(--card); padding:24px; max-width:680px; margin:20px auto; }
+.exam-gate h3 { margin:0 0 8px 0; font-size:19px; }
+.time-opt-row { display:flex; gap:8px; flex-wrap:wrap; margin:14px 0; }
+.grades-kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:10px; margin-bottom:20px; }
+.grades-kpi { border:1px solid var(--border); background:var(--card); padding:12px 14px; }
+.grades-kpi .kpi-label { font-size:11.5px; color:var(--muted); text-transform:uppercase; letter-spacing:0.04em; }
+.grades-kpi .kpi-val { font-size:22px; font-weight:800; margin-top:4px; }
+.status-pill { display:inline-block; font-size:11px; font-weight:700; padding:2px 7px; border:1px solid var(--border-strong); letter-spacing:0.03em; text-transform:uppercase; }
+.status-pill.pass { background:var(--ink); color:#FFFFFF; border-color:var(--ink); }
+.status-pill.timeout { border-color:#B91C1C; color:#B91C1C; background:#FFFFFF; }
+.nav-tab:disabled { opacity:0.42; cursor:not-allowed; }
+.day-pill:disabled { opacity:0.42; cursor:not-allowed; }
 </style>
 <link rel="manifest" href="./manifest.json">
 <link rel="apple-touch-icon" href="./icon-192.png">
@@ -247,6 +262,7 @@
       <button id="tabMaterial" class="nav-tab" type="button">2. Material</button>
       <button id="tabTests" class="nav-tab" type="button">3. Tests</button>
       <button id="tabTracker" class="nav-tab" type="button">4. Tracker</button>
+      <button id="tabGrades" class="nav-tab" type="button">5. Grades</button>
     </div>
   </div>
 </div>
@@ -303,6 +319,9 @@ function defaultState() {
     readDays: {},
     tracker: {},
     sm2: {},
+    testAttempts: [],
+    activeExam: null,
+    updatedAt: 0,
     session: { date: todayStr(), reviewed: 0, passed: 0 }
   };
 }
@@ -333,6 +352,8 @@ let runtime = {
   ankiIndex: 0,
   testSubmitted: false,
   retryIds: null,
+  reviewAttemptId: null,
+  selectedTimeLimitSec: 1200,
   answers: {},
   labs: {}
 };
@@ -349,6 +370,8 @@ function loadState() {
     const parsed = JSON.parse(raw);
     if (parsed && parsed.schemaVersion === SCHEMA_VERSION) {
       state = Object.assign(defaultState(), parsed);
+      if (!Array.isArray(state.testAttempts)) state.testAttempts = [];
+      if (state.activeExam && !state.activeExam.day) state.activeExam = null;
       if (!state.session || state.session.date !== todayStr()) {
         state.session = { date: todayStr(), reviewed: 0, passed: 0 };
       }
@@ -356,8 +379,175 @@ function loadState() {
   } catch (e) {}
 }
 
-function saveState() {
+function saveState(flushNow) {
+  state.updatedAt = Date.now();
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+  if (flushNow && window.__ccnaCloudFlush) {
+    window.__ccnaCloudFlush();
+  } else if (window.__ccnaCloudSave) {
+    window.__ccnaCloudSave();
+  }
+}
+
+let examTimerHandle = null;
+
+function formatClock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+}
+
+function formatDateTime(ts) {
+  try {
+    return new Date(ts).toLocaleString([], { year:"numeric", month:"short", day:"numeric", hour:"2-digit", minute:"2-digit" });
+  } catch (e) { return String(ts); }
+}
+
+function isExamLocked() {
+  return !!(state.activeExam && state.activeExam.day);
+}
+
+function syncActiveExamProgress() {
+  if (!isExamLocked()) return;
+  state.activeExam.answers = JSON.parse(JSON.stringify(runtime.answers || {}));
+  const lab = getLab(state.activeExam.day);
+  state.activeExam.labFlags = JSON.parse(JSON.stringify(lab.flags || {}));
+  saveState(false);
+}
+
+function computeExamGrade(dayNum, answersObj, labFlagsObj) {
+  const tdata = APP_DATA.tests[String(dayNum)];
+  let total = 0;
+  let score = 0;
+  const missedIds = [];
+
+  (tdata.mcq || []).forEach(item => {
+    total++;
+    if (answersObj[item.id] === item.correct) score++;
+    else missedIds.push(item.id);
+  });
+  (tdata.multi || []).forEach(item => {
+    total++;
+    const chosenArr = Array.isArray(answersObj[item.id]) ? answersObj[item.id].slice().sort((a, b) => a - b) : [];
+    const correctArr = item.correct.slice().sort((a, b) => a - b);
+    if (chosenArr.length === correctArr.length && chosenArr.every((v, i) => v === correctArr[i])) score++;
+    else missedIds.push(item.id);
+  });
+  ((tdata.dnd && tdata.dnd.items) || []).forEach(item => {
+    total++;
+    if (answersObj[item.id] === item.answer) score++;
+    else missedIds.push(item.id);
+  });
+  if (tdata.lab && Array.isArray(tdata.lab.tasks)) {
+    total++;
+    const allDone = tdata.lab.tasks.every(t => !!(labFlagsObj && labFlagsObj[t.check]));
+    if (allDone) score++;
+    else missedIds.push("lab_" + dayNum);
+  }
+  const pct = total > 0 ? Math.round((score / total) * 100) : 0;
+  return { score, total, pct, missedIds };
+}
+
+function startTimedExam(dayNum, durationSec) {
+  const now = Date.now();
+  const limit = Number(durationSec) || 1200;
+  runtime.answers = {};
+  runtime.retryIds = null;
+  runtime.reviewAttemptId = null;
+  runtime.testSubmitted = false;
+  runtime.labs[dayNum] = freshLabState(dayNum);
+  state.currentDay = dayNum;
+  state.activeTab = "tests";
+  state.activeExam = {
+    day: dayNum,
+    startedAt: now,
+    deadlineAt: now + limit * 1000,
+    durationSec: limit,
+    answers: {},
+    labFlags: {}
+  };
+  saveState(true);
+  ensureExamTimer();
+  render();
+}
+
+function finalizeActiveExam(timedOut) {
+  if (!isExamLocked()) return;
+  const ex = state.activeExam;
+  const dayNum = ex.day;
+  const answersSnap = JSON.parse(JSON.stringify(ex.answers || runtime.answers || {}));
+  const labObj = getLab(dayNum);
+  const labFlagsSnap = JSON.parse(JSON.stringify(ex.labFlags || labObj.flags || {}));
+  const graded = computeExamGrade(dayNum, answersSnap, labFlagsSnap);
+  const now = Date.now();
+  const elapsed = Math.min(ex.durationSec, Math.max(1, Math.round((now - ex.startedAt) / 1000)));
+  const attempt = {
+    id: "att_" + now + "_" + dayNum,
+    day: dayNum,
+    startedAt: ex.startedAt,
+    submittedAt: now,
+    durationSec: elapsed,
+    timeLimitSec: ex.durationSec,
+    timedOut: !!timedOut,
+    score: graded.score,
+    total: graded.total,
+    pct: graded.pct,
+    missedIds: graded.missedIds,
+    answers: answersSnap,
+    labFlags: labFlagsSnap
+  };
+  if (!Array.isArray(state.testAttempts)) state.testAttempts = [];
+  state.testAttempts.unshift(attempt);
+  if (!state.tracker[dayNum]) state.tracker[dayNum] = {};
+  state.tracker[dayNum].appTests = true;
+  state.activeExam = null;
+  if (examTimerHandle) { clearInterval(examTimerHandle); examTimerHandle = null; }
+  runtime.answers = answersSnap;
+  labObj.flags = labFlagsSnap;
+  runtime.testSubmitted = true;
+  runtime.retryIds = null;
+  runtime.reviewAttemptId = attempt.id;
+  saveState(true);
+  showToast(timedOut ? "Time is up — exam auto-submitted & saved." : "Exam submitted, graded & saved (" + graded.pct + "%).");
+  render();
+}
+
+function ensureExamTimer() {
+  if (examTimerHandle) { clearInterval(examTimerHandle); examTimerHandle = null; }
+  if (!isExamLocked()) return;
+  const tick = () => {
+    if (!isExamLocked()) {
+      if (examTimerHandle) { clearInterval(examTimerHandle); examTimerHandle = null; }
+      return;
+    }
+    const remSec = Math.ceil((state.activeExam.deadlineAt - Date.now()) / 1000);
+    if (remSec <= 0) {
+      finalizeActiveExam(true);
+      return;
+    }
+    const el = document.getElementById("examTimerClock");
+    if (el) {
+      el.textContent = formatClock(remSec);
+      el.className = "exam-timer" + (remSec <= 120 ? " urgent" : "");
+    }
+  };
+  examTimerHandle = setInterval(tick, 1000);
+}
+
+function openSavedAttempt(attemptId) {
+  const att = (state.testAttempts || []).find(a => a.id === attemptId);
+  if (!att) return;
+  state.currentDay = att.day;
+  state.activeTab = "tests";
+  runtime.answers = JSON.parse(JSON.stringify(att.answers || {}));
+  const lab = freshLabState(att.day);
+  lab.flags = JSON.parse(JSON.stringify(att.labFlags || {}));
+  runtime.labs[att.day] = lab;
+  runtime.testSubmitted = true;
+  runtime.retryIds = null;
+  runtime.reviewAttemptId = att.id;
+  render();
 }
 
 let toastTimer = null;
@@ -691,25 +881,49 @@ function checkLabTask(dayNum, checkKey) {
 
 /* ===================== RENDERING ===================== */
 function renderTopChrome() {
-  const lockBlocksMaterial = (state.activeTab === "tests" && state.recallLock && !runtime.testSubmitted);
-  document.getElementById("tabAnki").className = "nav-tab" + (state.activeTab === "anki" ? " active" : "");
-  document.getElementById("tabMaterial").className = "nav-tab" + (state.activeTab === "material" ? " active" : "");
-  document.getElementById("tabTests").className = "nav-tab" + (state.activeTab === "tests" ? " active" : "");
-  document.getElementById("tabTracker").className = "nav-tab" + (state.activeTab === "tracker" ? " active" : "");
-  document.getElementById("tabMaterial").disabled = lockBlocksMaterial;
-  document.getElementById("tabMaterial").title = lockBlocksMaterial ? "Active Recall Lock is ON — submit test or unlock to return to Material" : "";
+  const locked = isExamLocked();
+  if (locked) {
+    state.activeTab = "tests";
+    state.currentDay = state.activeExam.day;
+  }
+  const lockBlocksMaterial = locked || (state.activeTab === "tests" && state.recallLock && !runtime.testSubmitted && !!runtime.retryIds);
+  const tabIds = [
+    ["tabAnki", "anki"],
+    ["tabMaterial", "material"],
+    ["tabTests", "tests"],
+    ["tabTracker", "tracker"],
+    ["tabGrades", "grades"]
+  ];
+  tabIds.forEach(([elId, key]) => {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.className = "nav-tab" + (state.activeTab === key ? " active" : "");
+    if (key !== "tests") {
+      el.disabled = locked || (key === "material" && lockBlocksMaterial);
+      el.title = locked ? "Finish the active timed exam to unlock other tabs" : (el.disabled ? "Active Recall Lock is ON" : "");
+    } else {
+      el.disabled = false;
+      el.title = "";
+    }
+  });
 
   const pills = document.getElementById("dayPills");
-  pills.innerHTML = APP_DATA.days.map(d => {
-    const isAct = d.day === state.currentDay;
-    const mark = state.readDays[d.day] ? " ✓" : "";
-    return `<button class="day-btn ${isAct ? "active" : ""}" data-day="${d.day}" type="button">Day ${d.day}: ${escapeHtml(d.title)}${mark}</button>`;
-  }).join("");
-  pills.querySelectorAll(".day-btn").forEach(btn => {
+  pills.innerHTML = APP_DATA.days.map(d => `
+    <button type="button" class="day-pill ${d.day === state.currentDay ? "active" : ""}" data-day="${d.day}" ${locked && d.day !== state.activeExam.day ? "disabled" : ""}>
+      Day ${d.day}: ${escapeHtml(d.title)}
+    </button>
+  `).join("");
+  pills.querySelectorAll(".day-pill").forEach(btn => {
     btn.addEventListener("click", () => {
+      if (isExamLocked()) {
+        showToast("Timed exam in progress — finish it before switching days.");
+        return;
+      }
       state.currentDay = Number(btn.getAttribute("data-day"));
+      runtime.ankiFlipped = false;
       runtime.testSubmitted = false;
       runtime.retryIds = null;
+      runtime.reviewAttemptId = null;
       runtime.answers = {};
       buildAnkiQueue();
       saveState();
@@ -874,17 +1088,91 @@ function renderTests() {
   let missedIds = [];
   let qCounter = 0;
 
-  let html = `
-    <div class="test-header">
-      <div>
-        <strong>CCNA 200-301 v1.1 Exam Test — Day ${dayMeta.day}: ${escapeHtml(dayMeta.title)}</strong>
-        <div style="font-size:12.5px;color:var(--muted);">Single-Answer MCQ &amp; Exhibits · Choose-Two Multi-Response · Drag-and-Drop · Live Cisco IOS Lab</div>
+  // Restore active exam state if present (including cross-device resume!)
+  if (isExamLocked() && state.activeExam.day === state.currentDay && !runtime.testSubmitted) {
+    const remNow = Math.ceil((state.activeExam.deadlineAt - Date.now()) / 1000);
+    if (remNow <= 0) {
+      finalizeActiveExam(true);
+      return;
+    }
+    if (Object.keys(runtime.answers || {}).length === 0 && state.activeExam.answers && Object.keys(state.activeExam.answers).length > 0) {
+      runtime.answers = JSON.parse(JSON.stringify(state.activeExam.answers));
+    }
+    const curLab = getLab(state.currentDay);
+    if (state.activeExam.labFlags && Object.keys(curLab.flags || {}).length === 0 && Object.keys(state.activeExam.labFlags).length > 0) {
+      curLab.flags = JSON.parse(JSON.stringify(state.activeExam.labFlags));
+    }
+    ensureExamTimer();
+  }
+
+  // Gate screen when no timed exam is active, not reviewing an attempt, and not in retry practice
+  if (!isExamLocked() && !runtime.testSubmitted && !retrySet) {
+    const dayAtts = (state.testAttempts || []).filter(a => a.day === dayMeta.day);
+    const bestPct = dayAtts.length ? Math.max(...dayAtts.map(a => a.pct)) : null;
+    const totalQ = (tdata.mcq ? tdata.mcq.length : 0) + (tdata.multi ? tdata.multi.length : 0) + (tdata.dnd && tdata.dnd.items ? tdata.dnd.items.length : 0) + (tdata.lab ? 1 : 0);
+    const root = document.getElementById("appRoot");
+    root.innerHTML = `
+      <div class="exam-gate">
+        <div style="font-size:11.5px;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);font-weight:700;">Timed Exam Mode</div>
+        <h3>Day ${dayMeta.day} — ${escapeHtml(dayMeta.title)}</h3>
+        <div style="font-size:13.5px;color:var(--muted);line-height:1.5;">
+          ${tdata.mcq.length} Single-Answer MCQ · ${tdata.multi.length} Choose-Two · ${tdata.dnd.items.length} Drag-and-Drop · 1 Live IOS Lab (${totalQ} graded items).
+        </div>
+        <div style="margin-top:14px;padding:10px 12px;border-left:3px solid var(--ink);background:var(--bg);font-size:13px;">
+          Starting this exam <strong>locks all other tabs and day switches</strong> (synced across all your devices) until you submit or time runs out. Every answer is saved automatically.
+        </div>
+        <div style="margin-top:14px;font-size:12.5px;font-weight:700;">Select time limit:</div>
+        <div class="time-opt-row">
+          ${[900, 1200, 1800].map(sec => `
+            <button type="button" class="btn ${runtime.selectedTimeLimitSec === sec ? "btn-primary" : ""}" data-time-opt="${sec}">${sec / 60} min</button>
+          `).join("")}
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;align-items:center;">
+          <button id="btnStartTimedExam" class="btn btn-primary" type="button" style="padding:10px 20px;">Start Timed Exam →</button>
+          ${dayAtts.length ? `<button id="btnGoDayGrades" class="btn" type="button">View ${dayAtts.length} Attempt(s) (Best: ${bestPct}%)</button>` : ""}
+        </div>
       </div>
-      <div style="display:flex;align-items:center;gap:8px;">
-        <button id="btnToggleLock" class="btn-subtle" type="button">Active Recall Lock: ${state.recallLock ? "ON" : "OFF"}</button>
+    `;
+    root.querySelectorAll("[data-time-opt]").forEach(b => {
+      b.addEventListener("click", () => { runtime.selectedTimeLimitSec = Number(b.getAttribute("data-time-opt")); render(); });
+    });
+    document.getElementById("btnStartTimedExam").addEventListener("click", () => {
+      startTimedExam(dayMeta.day, runtime.selectedTimeLimitSec || 1200);
+    });
+    const bg = document.getElementById("btnGoDayGrades");
+    if (bg) bg.addEventListener("click", () => { state.activeTab = "grades"; saveState(); render(); });
+    return;
+  }
+
+  let html = "";
+  if (isExamLocked()) {
+    const remSec = Math.max(0, Math.ceil((state.activeExam.deadlineAt - Date.now()) / 1000));
+    html += `
+      <div class="exam-lock-bar">
+        <div>
+          <strong>TIMED EXAM IN PROGRESS — Day ${dayMeta.day}: ${escapeHtml(dayMeta.title)}</strong>
+          <div style="font-size:12px;opacity:0.85;">All other tabs and devices are locked until you submit or time expires. Answers auto-save.</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span id="examTimerClock" class="exam-timer ${remSec <= 120 ? "urgent" : ""}">${formatClock(remSec)}</span>
+        </div>
       </div>
-    </div>
-  `;
+    `;
+  } else {
+    const revAtt = runtime.reviewAttemptId ? (state.testAttempts || []).find(a => a.id === runtime.reviewAttemptId) : null;
+    html += `
+      <div class="test-header">
+        <div>
+          <strong>${revAtt ? `Saved Attempt Review — Day ${dayMeta.day}: ${escapeHtml(dayMeta.title)}` : `CCNA 200-301 v1.1 Exam Test — Day ${dayMeta.day}: ${escapeHtml(dayMeta.title)}`}</strong>
+          <div style="font-size:12.5px;color:var(--muted);">${revAtt ? `Submitted ${formatDateTime(revAtt.submittedAt)} · Time used: ${formatClock(revAtt.durationSec)} / ${formatClock(revAtt.timeLimitSec)}${revAtt.timedOut ? " · AUTO-SUBMITTED (TIME UP)" : ""}` : "Practice Review · Single-Answer MCQ · Choose-Two · Drag-and-Drop · Live IOS Lab"}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <button id="btnGoGradesTop" class="btn-subtle" type="button">5. Grades</button>
+          <button id="btnToggleLock" class="btn-subtle" type="button">Active Recall Lock: ${state.recallLock ? "ON" : "OFF"}</button>
+        </div>
+      </div>
+    `;
+  }
 
   if (retrySet) {
     html += `<div class="inline-confirm"><span><strong>Retry Missed Only Mode</strong> — showing ${retrySet.size} missed item(s).</span><button id="btnShowAllItems" class="btn-subtle" type="button">Show Full Exam</button></div>`;
@@ -1059,7 +1347,8 @@ function renderTests() {
         <div><strong>Exam Score: ${totalCorrect} / ${totalGradable} (${pct}%)</strong></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           ${missedIds.length > 0 ? `<button id="btnRetryMissed" class="btn btn-primary" type="button">Retry Missed Only (${missedIds.length})</button>` : ""}
-          <button id="btnResetExam" class="btn" type="button">Reset Exam</button>
+          <button id="btnGoGradesFooter" class="btn" type="button">View All Grades</button>
+          <button id="btnResetExam" class="btn" type="button">New Timed Attempt</button>
         </div>
       </div>
     `;
@@ -1073,16 +1362,21 @@ function renderTests() {
   if (iosLog) iosLog.scrollTop = iosLog.scrollHeight;
 
   // Bindings
-  document.getElementById("btnToggleLock").addEventListener("click", () => {
+  const btnToggleLock = document.getElementById("btnToggleLock");
+  if (btnToggleLock) btnToggleLock.addEventListener("click", () => {
     state.recallLock = !state.recallLock; saveState(); render();
   });
+  const btnGradesTop = document.getElementById("btnGoGradesTop");
+  if (btnGradesTop) btnGradesTop.addEventListener("click", () => { state.activeTab = "grades"; saveState(); render(); });
+  const btnGradesFooter = document.getElementById("btnGoGradesFooter");
+  if (btnGradesFooter) btnGradesFooter.addEventListener("click", () => { state.activeTab = "grades"; saveState(); render(); });
   const btnAll = document.getElementById("btnShowAllItems");
   if (btnAll) btnAll.addEventListener("click", () => {
     runtime.retryIds = null; runtime.testSubmitted = false; render();
   });
   root.querySelectorAll('input[type="radio"]').forEach(inp => {
     inp.addEventListener("change", () => {
-      runtime.answers[inp.name] = Number(inp.value); render();
+      runtime.answers[inp.name] = Number(inp.value); syncActiveExamProgress(); render();
     });
   });
   root.querySelectorAll("[data-multi-id]").forEach(cb => {
@@ -1102,17 +1396,19 @@ function renderTests() {
         arr = arr.filter(x => x !== val);
       }
       runtime.answers[id] = arr;
+      syncActiveExamProgress();
       render();
     });
   });
   root.querySelectorAll("[data-mx-id]").forEach(sel => {
-    sel.addEventListener("change", () => { runtime.answers[sel.getAttribute("data-mx-id")] = sel.value; });
+    sel.addEventListener("change", () => { runtime.answers[sel.getAttribute("data-mx-id")] = sel.value; syncActiveExamProgress(); });
   });
 
   const iosInput = document.getElementById("iosInput");
   const execIos = () => {
     if (!iosInput) return;
     runIosCommand(state.currentDay, iosInput.value);
+    syncActiveExamProgress();
     render();
     const inp2 = document.getElementById("iosInput");
     if (inp2) inp2.focus();
@@ -1131,7 +1427,7 @@ function renderTests() {
   });
 
   const btnSub = document.getElementById("btnSubmitTest");
-  if (btnSub) btnSub.addEventListener("click", () => { runtime.testSubmitted = true; render(); });
+  if (btnSub) btnSub.addEventListener("click", () => { if (isExamLocked()) finalizeActiveExam(false); else { runtime.testSubmitted = true; render(); } });
   const btnRetry = document.getElementById("btnRetryMissed");
   if (btnRetry) btnRetry.addEventListener("click", () => {
     runtime.retryIds = missedIds.slice();
@@ -1145,6 +1441,7 @@ function renderTests() {
   if (btnResetExam) btnResetExam.addEventListener("click", () => {
     runtime.testSubmitted = false;
     runtime.retryIds = null;
+    runtime.reviewAttemptId = null;
     runtime.answers = {};
     runtime.labs[state.currentDay] = freshLabState(state.currentDay);
     render();
@@ -1242,16 +1539,96 @@ function renderTracker() {
   });
 }
 
+function renderGrades() {
+  const atts = Array.isArray(state.testAttempts) ? state.testAttempts : [];
+  const totalAttempts = atts.length;
+  const testedDaysSet = new Set(atts.map(a => a.day));
+  const avgPct = totalAttempts ? Math.round(atts.reduce((s, a) => s + a.pct, 0) / totalAttempts) : 0;
+  const bestOverall = totalAttempts ? Math.max(...atts.map(a => a.pct)) : 0;
+
+  const dayRows = APP_DATA.days.map(d => {
+    const dAtts = atts.filter(a => a.day === d.day);
+    const best = dAtts.length ? Math.max(...dAtts.map(a => a.pct)) + "%" : "—";
+    const latest = dAtts.length ? dAtts[0] : null;
+    return `
+      <tr>
+        <td><strong>Day ${d.day}</strong><div style="font-size:12px;color:var(--muted);">${escapeHtml(d.title)}</div></td>
+        <td style="text-align:center;">${dAtts.length}</td>
+        <td style="text-align:center;font-weight:700;">${best}</td>
+        <td>${latest ? `${latest.score}/${latest.total} (${latest.pct}%)` : "—"}</td>
+        <td style="white-space:nowrap;">
+          ${latest ? `<button type="button" class="btn-subtle" data-rev-att="${latest.id}">Review</button>` : ""}
+          <button type="button" class="btn-subtle" data-retry-day="${d.day}">${dAtts.length ? "Retry" : "Start"}</button>
+        </td>
+      </tr>
+    `;
+  }).join("");
+
+  const historyRows = atts.length ? atts.map(a => `
+    <tr>
+      <td style="font-size:12.5px;">${formatDateTime(a.submittedAt)}</td>
+      <td><strong>Day ${a.day}</strong></td>
+      <td><strong>${a.score} / ${a.total}</strong> (${a.pct}%)</td>
+      <td style="font-family:ui-monospace,monospace;font-size:12.5px;">${formatClock(a.durationSec)} / ${formatClock(a.timeLimitSec)}</td>
+      <td>${a.timedOut ? `<span class="status-pill timeout">Time Up</span>` : (a.pct >= 70 ? `<span class="status-pill pass">Passed</span>` : `<span class="status-pill">Review</span>`)}</td>
+      <td><button type="button" class="btn-subtle" data-rev-att="${a.id}">Review Answers</button></td>
+    </tr>
+  `).join("") : `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">No completed exam attempts yet. Start any day's timed exam in <strong>3. Tests</strong>.</td></tr>`;
+
+  const root = document.getElementById("appRoot");
+  root.innerHTML = `
+    <div class="test-header">
+      <div>
+        <strong>Grades &amp; Attempt History</strong>
+        <div style="font-size:12.5px;color:var(--muted);">Every completed timed exam is saved locally and synced to Cloud Sync.</div>
+      </div>
+    </div>
+    <div class="grades-kpis">
+      <div class="grades-kpi"><div class="kpi-label">Total Attempts</div><div class="kpi-val">${totalAttempts}</div></div>
+      <div class="grades-kpi"><div class="kpi-label">Days Tested</div><div class="kpi-val">${testedDaysSet.size} / ${APP_DATA.days.length}</div></div>
+      <div class="grades-kpi"><div class="kpi-label">Average Score</div><div class="kpi-val">${totalAttempts ? avgPct + "%" : "—"}</div></div>
+      <div class="grades-kpi"><div class="kpi-label">Best Overall</div><div class="kpi-val">${totalAttempts ? bestOverall + "%" : "—"}</div></div>
+    </div>
+    <div class="section-divider">Per-Day Summary</div>
+    <table class="tracker-table">
+      <thead><tr><th>Day</th><th style="text-align:center;">Attempts</th><th style="text-align:center;">Best</th><th>Latest</th><th>Actions</th></tr></thead>
+      <tbody>${dayRows}</tbody>
+    </table>
+    <div class="section-divider" style="margin-top:26px;">Attempt History (Newest First)</div>
+    <table class="tracker-table">
+      <thead><tr><th>Date</th><th>Day</th><th>Score</th><th>Time Used</th><th>Status</th><th>Action</th></tr></thead>
+      <tbody>${historyRows}</tbody>
+    </table>
+  `;
+  root.querySelectorAll("[data-rev-att]").forEach(b => {
+    b.addEventListener("click", () => openSavedAttempt(b.getAttribute("data-rev-att")));
+  });
+  root.querySelectorAll("[data-retry-day]").forEach(b => {
+    b.addEventListener("click", () => {
+      state.currentDay = Number(b.getAttribute("data-retry-day"));
+      state.activeTab = "tests";
+      runtime.testSubmitted = false;
+      runtime.retryIds = null;
+      runtime.reviewAttemptId = null;
+      runtime.answers = {};
+      saveState();
+      render();
+    });
+  });
+}
+
 function render() {
   renderTopChrome();
   if (state.activeTab === "anki") renderAnki();
   else if (state.activeTab === "material") renderMaterial();
   else if (state.activeTab === "tracker") renderTracker();
+  else if (state.activeTab === "grades") renderGrades();
   else renderTests();
 }
 
 /* ===================== GLOBAL CONTROLS ===================== */
 document.getElementById("tabAnki").addEventListener("click", () => {
+  if (isExamLocked()) { showToast("Finish the active timed exam first."); return; }
   state.activeTab = "anki"; buildAnkiQueue(); saveState(); render();
 });
 document.getElementById("tabMaterial").addEventListener("click", () => {
@@ -1265,7 +1642,12 @@ document.getElementById("tabTests").addEventListener("click", () => {
   state.activeTab = "tests"; runtime.testSubmitted = false; runtime.retryIds = null; saveState(); render();
 });
 document.getElementById("tabTracker").addEventListener("click", () => {
+  if (isExamLocked()) { showToast("Finish the active timed exam first."); return; }
   state.activeTab = "tracker"; saveState(); render();
+});
+document.getElementById("tabGrades").addEventListener("click", () => {
+  if (isExamLocked()) { showToast("Finish the active timed exam first."); return; }
+  state.activeTab = "grades"; saveState(); render();
 });
 
 document.getElementById("btnExport").addEventListener("click", () => {
@@ -1328,6 +1710,7 @@ document.addEventListener("keydown", (ev) => {
 });
 
 loadState();
+if (isExamLocked()) { state.activeTab = 'tests'; state.currentDay = state.activeExam.day; ensureExamTimer(); }
 buildAnkiQueue();
 render();
 </script>
@@ -1416,6 +1799,19 @@ const FIREBASE_CONFIG = {
         console.warn("Cloud save failed:", e);
       }
     }, 800);
+  };
+
+  window.__ccnaCloudFlush = async function () {
+    if (!currentUser || applyingRemote) return;
+    if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+    try {
+      await db.collection("ccna_users").doc(currentUser.uid).set(
+        { state: state, updatedAt: Number(state.updatedAt || Date.now()) },
+        { merge: true }
+      );
+    } catch (e) {
+      console.warn("Cloud flush failed:", e);
+    }
   };
 
   auth.onAuthStateChanged((user) => {
